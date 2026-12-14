@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Thermodrucker – Bluetooth-Test</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+    body { margin: 0; background: #f3f4f6; color: #111827; }
+    main { max-width: 760px; margin: 32px auto; padding: 0 16px 40px; }
+    h1 { font-size: 1.65rem; margin-bottom: 6px; }
+    .muted { color: #4b5563; }
+    section { background: white; border: 1px solid #e5e7eb; border-radius: 14px; padding: 18px; margin: 16px 0; }
+    label { display: block; font-weight: 650; margin: 12px 0 6px; }
+    input, textarea, select { box-sizing: border-box; width: 100%; padding: 11px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; background: white; }
+    textarea { min-height: 150px; resize: vertical; }
+    button { border: 0; border-radius: 9px; padding: 11px 15px; font: inherit; font-weight: 650; cursor: pointer; background: #1d4ed8; color: white; margin: 8px 8px 0 0; }
+    button.secondary { background: #e5e7eb; color: #111827; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .status { padding: 11px; border-radius: 8px; background: #eff6ff; color: #1e40af; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .warning { background: #fffbeb; color: #92400e; padding: 12px; border-radius: 8px; }
+    .small { font-size: .9rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .row button { margin-right: 0; }
+    code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Thermodrucker – Bluetooth-Test</h1>
+  <p class="muted">Verbindet sich direkt im Browser mit einem Bluetooth-LE-Gerät und versucht, Text zu senden. Keine Datenbank, kein Server und keine App nötig.</p>
+
+  <section>
+    <h2>1. Drucker verbinden</h2>
+    <div class="warning small">
+      Funktioniert nur, wenn der Drucker <strong>Bluetooth Low Energy (BLE)</strong> mit einer beschreibbaren GATT-Characteristic verwendet. Viele günstige Thermodrucker nutzen stattdessen Bluetooth Classic oder ein proprietäres Protokoll – dann kann diese Webseite nicht direkt drucken.
+    </div>
+    <div class="row">
+      <button id="connect">Bluetooth-Gerät suchen</button>
+      <button id="disconnect" class="secondary" disabled>Trennen</button>
+    </div>
+    <p id="deviceInfo" class="muted small">Noch kein Gerät verbunden.</p>
+  </section>
+
+  <section>
+    <h2>2. Druckverbindung auswählen</h2>
+    <p class="muted small">Nach dem Verbinden werden zugängliche Dienste und Characteristics aufgelistet. Wähle eine Characteristic mit Schreibzugriff (write / write without response).</p>
+    <label for="characteristic">Schreibbare Characteristic</label>
+    <select id="characteristic" disabled>
+      <option value="">Zuerst Drucker verbinden</option>
+    </select>
+    <button id="refresh" class="secondary" disabled>Dienste erneut einlesen</button>
+  </section>
+
+  <section>
+    <h2>3. Testtext drucken</h2>
+    <label for="printText">Text</label>
+    <textarea id="printText">Hallo!
+Das ist ein Testdruck.
+--------------------
+Thermodrucker-Test</textarea>
+    <label class="row" style="font-weight:400"><input id="lineFeed" type="checkbox" checked style="width:auto"> Zeilenumbruch am Ende senden</label>
+    <div class="row">
+      <button id="print" disabled>Text drucken</button>
+      <button id="label" class="secondary" disabled>Etikett-Test drucken</button>
+    </div>
+    <p class="muted small">Es werden UTF-8-Bytes gesendet. Nicht jeder Drucker unterstützt UTF-8 oder ESC/POS; Umlaute und Formatierung können deshalb abweichen.</p>
+  </section>
+
+  <section>
+    <h2>Status / Protokoll</h2>
+    <div id="status" class="status" role="status">Bereit. Öffne diese Seite in Chrome oder Edge und starte die Bluetooth-Suche.</div>
+    <button id="clearLog" class="secondary">Protokoll leeren</button>
+  </section>
+
+  <p class="muted small">Hinweis: Web Bluetooth benötigt eine sichere Verbindung (HTTPS). GitHub Pages erfüllt das. Auf iPhone/iPad wird Web Bluetooth in Safari nicht unterstützt; am besten mit Chrome auf Android oder Chrome/Edge am Computer testen.</p>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  let device = null;
+  let server = null;
+  let writable = null;
+  let characteristics = [];
+
+  const commonServices = [
+    'generic_access', 'generic_attribute',
+    '0000ff00-0000-1000-8000-00805f9b34fb',
+    '0000fff0-0000-1000-8000-00805f9b34fb',
+    '000018f0-0000-1000-8000-00805f9b34fb',
+    '0000fee7-0000-1000-8000-00805f9b34fb'
+  ];
+
+  function log(message) {
+    const box = $('status');
+    box.textContent = `${new Date().toLocaleTimeString()} – ${message}\n` + box.textContent;
+  }
+  function updateButtons() {
+    $('disconnect').disabled = !device?.gatt?.connected;
+    $('refresh').disabled = !server?.connected;
+    $('characteristic').disabled = characteristics.length === 0;
+    $('print').disabled = !writable;
+    $('label').disabled = !writable;
+  }
+  function uuidName(uuid) {
+    try { return BluetoothUUID.getCharacteristic ? uuid : uuid; } catch { return uuid; }
+  }
+
+  async function loadCharacteristics() {
+    if (!server?.connected) return;
+    characteristics = [];
+    $('characteristic').innerHTML = '';
+    const services = await server.getPrimaryServices();
+    log(`${services.length} Dienst(e) gefunden.`);
+    for (const service of services) {
+      log(`Dienst: ${service.uuid}`);
+      const chars = await service.getCharacteristics();
+      for (const ch of chars) {
+        const p = ch.properties;
+        const canWrite = p.write || p.writeWithoutResponse;
+        log(`  Characteristic ${ch.uuid} – ${canWrite ? 'SCHREIBBAR' : 'nicht schreibbar'}${p.notify ? ', notify' : ''}`);
+        if (canWrite) characteristics.push({ ch, serviceUuid: service.uuid });
+      }
+    }
+    if (!characteristics.length) {
+      $('characteristic').innerHTML = '<option value="">Keine schreibbare Characteristic gefunden</option>';
+      log('Keine beschreibbare Characteristic gefunden. Möglicherweise nutzt der Drucker Bluetooth Classic oder ein anderes Protokoll.');
+    } else {
+      characteristics.forEach((item, i) => {
+        const option = document.createElement('option');
+        option.value = String(i);
+        option.textContent = `${item.ch.uuid} (${item.ch.properties.writeWithoutResponse ? 'write without response' : 'write'})`;
+        $('characteristic').appendChild(option);
+      });
+      writable = characteristics[0].ch;
+      log(`${characteristics.length} beschreibbare Characteristic(s) gefunden.`);
+    }
+    updateButtons();
+  }
+
+  $('connect').addEventListener('click', async () => {
+    if (!('bluetooth' in navigator)) {
+      log('Web Bluetooth wird von diesem Browser nicht unterstützt. Bitte Chrome oder Edge verwenden.');
+      return;
+    }
+    try {
+      log('Bluetooth-Geräteauswahl wird geöffnet …');
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: commonServices
+      });
+      $('deviceInfo').textContent = `Ausgewählt: ${device.name || '(Name nicht verfügbar)'} – ${device.id}`;
+      device.addEventListener('gattserverdisconnected', () => {
+        server = null; writable = null; characteristics = [];
+        $('characteristic').innerHTML = '<option value="">Nicht verbunden</option>';
+        log('Bluetooth-Verbindung getrennt.');
+        updateButtons();
+      });
+      server = await device.gatt.connect();
+      log(`Verbunden mit ${device.name || device.id}.`);
+      await loadCharacteristics();
+      updateButtons();
+    } catch (e) {
+      log(`Verbindung fehlgeschlagen: ${e.name || 'Fehler'} – ${e.message}`);
+    }
+  });
+
+  $('disconnect').addEventListener('click', () => {
+    if (device?.gatt?.connected) device.gatt.disconnect();
+  });
+  $('refresh').addEventListener('click', async () => {
+    try { await loadCharacteristics(); } catch (e) { log(`Einlesen fehlgeschlagen: ${e.message}`); }
+  });
+  $('characteristic').addEventListener('change', () => {
+    const item = characteristics[Number($('characteristic').value)];
+    writable = item?.ch || null;
+    updateButtons();
+  });
+
+  async function sendBytes(bytes) {
+    if (!writable) throw new Error('Keine schreibbare Characteristic ausgewählt.');
+    // Kleine Datenpakete sind mit vielen BLE-Geräten kompatibler.
+    const chunkSize = 20;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const chunk = bytes.slice(i, i + chunkSize);
+      if (writable.properties.writeWithoutResponse && writable.writeValueWithoutResponse) {
+        await writable.writeValueWithoutResponse(chunk);
+      } else {
+        await writable.writeValueWithResponse(chunk);
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    log(`${bytes.length} Byte gesendet.`);
+  }
+
+  $('print').addEventListener('click', async () => {
+    try {
+      let text = $('printText').value;
+      if ($('lineFeed').checked) text += '\n';
+      await sendBytes(new TextEncoder().encode(text));
+    } catch (e) { log(`Drucken fehlgeschlagen: ${e.name || 'Fehler'} – ${e.message}`); }
+  });
+
+  $('label').addEventListener('click', async () => {
+    try {
+      const text = $('printText').value || 'TEST-ETIKETT';
+      const label = `\n========================\n${text}\n========================\n\n`;
+      await sendBytes(new TextEncoder().encode(label));
+    } catch (e) { log(`Etikett-Test fehlgeschlagen: ${e.name || 'Fehler'} – ${e.message}`); }
+  });
+
+  $('clearLog').addEventListener('click', () => $('status').textContent = 'Protokoll geleert.');
+  updateButtons();
+})();
+</script>
+</body>
+</html>
